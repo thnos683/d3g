@@ -1,4 +1,4 @@
-name: DCInside connectivity probe
+name: DCInside Chromium connectivity
 on:
   push:
     branches: [codex/gallery-probe]
@@ -7,24 +7,72 @@ permissions:
   contents: read
 jobs:
   gallery:
-    runs-on: macos-latest
-    timeout-minutes: 8
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - run: python -m pip install "curl-cffi>=0.18,<0.19" beautifulsoup4
-      - name: Fetch the actual gallery list
+      - run: python -m pip install "playwright>=1.52,<2"
+      - name: Load the actual gallery in Chrome
         run: |
-          python - <<'PY'
-          from curl_cffi import requests
-          from bs4 import BeautifulSoup
+          xvfb-run -a python - <<'PY'
+          import json
+          import shutil
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+          from playwright.sync_api import sync_playwright
+
           url = 'https://gall.dcinside.com/mgallery/board/lists/?id=boobs'
-          with requests.Session(impersonate='chrome', timeout=15) as session:
-              response = session.get(url)
-              print(f'HTTP {response.status_code}, cf-mitigated={response.headers.get("cf-mitigated", "-")}')
-              rows = BeautifulSoup(response.content, 'html.parser').select('table.gall_list tbody tr.us-post')
-              print(f'Gallery post rows: {len(rows)}')
-              if response.status_code != 200 or not rows:
-                  raise SystemExit(1)
+          chrome = shutil.which('google-chrome') or shutil.which('google-chrome-stable')
+          if not chrome:
+              raise SystemExit('Chrome is unavailable on the runner')
+
+          with tempfile.TemporaryDirectory() as profile:
+              browser = subprocess.Popen([
+                  chrome, f'--user-data-dir={profile}', '--no-first-run',
+                  '--no-default-browser-check', '--remote-debugging-port=9222', 'about:blank',
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              try:
+                  endpoint = 'http://127.0.0.1:9222'
+                  for _ in range(40):
+                      try:
+                          with urllib.request.urlopen(endpoint + '/json/version', timeout=1) as response:
+                              print(json.load(response)['Browser'], flush=True)
+                          break
+                      except OSError:
+                          if browser.poll() is not None:
+                              raise SystemExit('Chrome stopped before connecting')
+                          time.sleep(0.25)
+                  else:
+                      raise SystemExit('Chrome did not start')
+                  with sync_playwright() as driver:
+                      connected = driver.chromium.connect_over_cdp(endpoint, timeout=10000)
+                      context = connected.contexts[0]
+                      page = context.pages[0]
+                      page.on('response', lambda response: print(
+                          'Gallery navigation:', response.status, 'challenge:',
+                          response.headers.get('cf-mitigated', '-'), flush=True,
+                      ) if response.request.is_navigation_request() and response.url.startswith(url) else None)
+                      page.goto(url, wait_until='domcontentloaded', timeout=25000)
+                      table = page.locator('table.gall_list tbody')
+                      try:
+                          table.wait_for(state='attached', timeout=25000)
+                      except Exception:
+                          print('Gallery did not load. Page title:', page.title(), flush=True)
+                          raise SystemExit(1)
+                      rows = table.locator('tr.us-post').count()
+                      print('Gallery post rows:', rows, flush=True)
+                      if not rows:
+                          raise SystemExit(1)
+              finally:
+                  browser.terminate()
+                  try:
+                      browser.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      browser.kill()
+                      browser.wait()
           PY
