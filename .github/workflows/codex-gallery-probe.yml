@@ -28,6 +28,7 @@ jobs:
       - name: Collect a real post using the existing monitor
         run: |
           python -u - <<'PY'
+          from contextlib import chdir
           from pathlib import Path
           from tempfile import TemporaryDirectory
           from urllib.parse import urljoin, urlparse
@@ -37,9 +38,9 @@ jobs:
           from bs4 import BeautifulSoup
           import main_github as monitor_app
 
-          with TemporaryDirectory(prefix='dc-gallery-hosted-test-') as temp:
+          with TemporaryDirectory(prefix='dc-gallery-hosted-test-') as temp, chdir(temp):
               folder = Path(temp)
-              os.chdir(folder)
+
               monitor_app.SHARED_DIR = folder / 'shared'
               worker = monitor_app.Notification(os.environ['DC_GALLERY_URL'], False, False, '', '', None)
               worker.logger.setLevel(logging.WARNING)
