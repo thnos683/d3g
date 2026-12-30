@@ -514,8 +514,14 @@ class _DCRelaySession(requests.Session):
         self.renew_at = time.monotonic() + 180
         return self.token
 
-    def request(self, method, url, *, headers=None, data=None, timeout=HTTP_TIMEOUT,
-                stream=False, allow_redirects=True):
+    def request(self, method, url, *, params=None, headers=None, data=None, json=None,
+                timeout=HTTP_TIMEOUT, stream=False, allow_redirects=True):
+        if json is not None:
+            raise requests.RequestException('DCInside relay accepts form data only')
+        if params:
+            prepared = requests.PreparedRequest()
+            prepared.prepare_url(url, params)
+            url = prepared.url
         referer = (headers or {}).get('Referer')
         for _ in range(10):
             if not _is_dc_relay_host(urlparse(url).hostname or ''):
