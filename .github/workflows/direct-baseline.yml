@@ -1,0 +1,69 @@
+name: Verify direct gallery baseline
+on:
+  push:
+    branches: [codex/direct-gallery-baseline]
+    paths: ['.github/workflows/direct-baseline.yml']
+permissions:
+  contents: read
+jobs:
+  direct:
+    if: github.repository == 'thnos683/d3g'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.txt
+      - name: Inspect published sitemap format and the previous default URL once
+        run: |
+          python -u - <<'PY'
+          import re, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          import requests
+          from bs4 import BeautifulSoup
+          import main_github as monitor
+
+          def info(label, r):
+              status = [str(x.status_code) for x in [*r.history, r]]
+              print(label, 'HTTP', ' -> '.join(status), 'path', urlsplit(r.url).path,
+                    'cf-mitigated', r.headers.get('cf-mitigated', '-'),
+                    'type', r.headers.get('Content-Type', '').split(';')[0])
+              return r.status_code == 200 and not r.headers.get('cf-mitigated')
+
+          # Only public indexes listed in the publisher's robots.txt. No crawling of their links.
+          for num in [1, 2]:
+              try:
+                  with requests.get(f'https://gall.dcinside.com/_seo/mgall_gall{num}.xml',
+                                    timeout=12, allow_redirects=False, stream=True) as r:
+                      if not info(f'Sitemap {num}', r):
+                          break
+                      xml = r.raw.read(8000000, decode_content=True)
+                      links = re.findall(rb'<loc>([^<]+)</loc>', xml)
+                      print('Index URLs:', len(links), 'galleries:', sum(b'/lists' in x for x in links),
+                            'articles:', sum(b'/view' in x for x in links),
+                            'feed:', bool(re.search(rb'<(rss|feed|sitemapindex)\b', xml)))
+              except requests.RequestException as e:
+                  print('Sitemap unavailable:', type(e).__name__)
+                  break
+              time.sleep(2)
+
+          wf = Path('.github/workflows/dc-monitor.yml').read_text(encoding='utf-8')
+          url = re.search(r"default: '(https://gall[.]dcinside[.]com/[^']+)'", wf)[1]
+          assert url == 'https://gall.dcinside.com/mgallery/board/lists?id=boobs'
+          with monitor.get_dc_session() as client:
+              with client.get(url, timeout=10) as r:
+                  if not info('Original list', r):
+                      raise SystemExit('Direct list unavailable. No retries.')
+                  page = BeautifulSoup(r.content, 'html.parser')
+                  count = sum(node.get_text(strip=True).isdecimal()
+                              for node in page.select('table.gall_list tr.us-post td.gall_num'))
+                  print('Numbered rows:', count, 'advertised feeds:',
+                        len(page.select('link[type="application/rss+xml"],link[type="application/atom+xml"]')))
+                  if not count:
+                      raise SystemExit('No numbered gallery rows.')
+          PY
