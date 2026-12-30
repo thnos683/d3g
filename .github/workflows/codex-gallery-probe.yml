@@ -1,78 +1,77 @@
-name: DCInside mobile gallery connectivity
+name: DCInside Supabase Seoul connectivity
 on:
   push:
     branches: [codex/gallery-probe]
     paths: [.github/workflows/codex-gallery-probe.yml]
 permissions:
   contents: read
+  id-token: write
 jobs:
   gallery:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - run: python -m pip install "playwright>=1.52,<2"
-      - name: Load the actual gallery in Chrome
+      - run: python -m pip install "beautifulsoup4~=4.11.0"
+      - name: Read the real gallery and latest post through Seoul
         run: |
-          xvfb-run -a python - <<'PY'
+          python - <<'PY'
           import json
-          import shutil
-          import subprocess
-          import tempfile
-          import time
-          import urllib.error
-          import urllib.request
-          from playwright.sync_api import sync_playwright
+          import os
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode, urlparse, parse_qs
+          from urllib.request import Request, urlopen
+          from bs4 import BeautifulSoup
 
-          url = 'https://m.dcinside.com/board/boobs'
-          chrome = shutil.which('google-chrome') or shutil.which('google-chrome-stable')
-          if not chrome:
-              raise SystemExit('Chrome is unavailable on the runner')
+          endpoint = 'https://jzaenyngrjspekhdklai.supabase.co/functions/v1/dc-gallery-connectivity-probe'
+          oidc_endpoint = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&' + urlencode({'audience': 'dc-monitor-connection-check'})
+          request = Request(oidc_endpoint, headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urlopen(request, timeout=10) as response:
+              token = json.load(response)['value']
 
-          with tempfile.TemporaryDirectory() as profile:
-              browser = subprocess.Popen([
-                  chrome, f'--user-data-dir={profile}', '--no-first-run',
-                  '--no-default-browser-check', '--remote-debugging-port=9222', 'about:blank',
-              ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          def read(layout, post_id=None):
+              params = {'layout': layout}
+              if post_id:
+                  params['post'] = post_id
+              request = Request(endpoint + '?' + urlencode(params), method='POST', data=b'', headers={
+                  'Authorization': 'Bearer ' + token,
+                  'x-region': 'ap-northeast-2',
+              })
               try:
-                  endpoint = 'http://127.0.0.1:9222'
-                  for _ in range(40):
-                      try:
-                          with urllib.request.urlopen(endpoint + '/json/version', timeout=1) as response:
-                              print(json.load(response)['Browser'], flush=True)
-                          break
-                      except OSError:
-                          if browser.poll() is not None:
-                              raise SystemExit('Chrome stopped before connecting')
-                          time.sleep(0.25)
-                  else:
-                      raise SystemExit('Chrome did not start')
-                  with sync_playwright() as driver:
-                      connected = driver.chromium.connect_over_cdp(endpoint, timeout=10000)
-                      context = connected.contexts[0]
-                      page = context.pages[0]
-                      page.on('response', lambda response: print(
-                          'Gallery navigation:', response.status, 'challenge:',
-                          response.headers.get('cf-mitigated', '-'), flush=True,
-                      ) if response.request.is_navigation_request() and response.url.startswith(url) else None)
-                      page.goto(url, wait_until='domcontentloaded', timeout=25000)
-                      table = page.locator('a[href*="/board/boobs/"]').first
-                      try:
-                          table.wait_for(state='attached', timeout=25000)
-                      except Exception:
-                          print('Gallery did not load. Page title:', page.title(), flush=True)
-                          raise SystemExit(1)
-                      rows = page.locator('a[href*="/board/boobs/"]').count()
-                      print('Gallery post rows:', rows, flush=True)
-                      if not rows:
-                          raise SystemExit(1)
-              finally:
-                  browser.terminate()
-                  try:
-                      browser.wait(timeout=5)
-                  except subprocess.TimeoutExpired:
-                      browser.kill()
-                      browser.wait()
+                  with urlopen(request, timeout=18) as response:
+                      upstream = response.headers['X-DC-Upstream-Status']
+                      print(layout, 'post' if post_id else 'list', 'region', response.headers.get('x-sb-edge-region'),
+                            'upstream', upstream, 'challenge', response.headers.get('X-DC-Challenge'), flush=True)
+                      return response.read(4 * 1024 * 1024) if upstream == '200' else b''
+              except HTTPError as error:
+                  print(f'Relay request failed: HTTP {error.code}', flush=True)
+                  return b''
+
+          for layout in ('desktop', 'mobile'):
+              html = read(layout)
+              if not html:
+                  continue
+              dom = BeautifulSoup(html, 'html.parser')
+              if layout == 'desktop':
+                  rows = dom.select('table.gall_list tbody tr.us-post')
+                  ids = [parse_qs(urlparse(a['href']).query).get('no', [''])[0]
+                         for row in rows for a in row.select('a[href*="board/view"]')]
+              else:
+                  prefix = '/board/boobs/'
+                  ids = [urlparse(a['href']).path.rsplit('/', 1)[-1]
+                         for a in dom.select('a[href*="/board/boobs/"]')
+                         if urlparse(a['href']).path.startswith(prefix)]
+              ids = list(dict.fromkeys(n for n in ids if n.isdecimal()))
+              print('Real gallery rows:', len(ids), flush=True)
+              if not ids:
+                  continue
+              post = BeautifulSoup(read(layout, ids[0]), 'html.parser')
+              if post.select_one('.write_div, .writing_view_box, .view_content_wrap, .thum-txt'):
+                  print('Real post body verified:', ids[0], flush=True)
+                  break
+              print('Post body missing', flush=True)
+          else:
+              raise SystemExit('The hosted path did not return the real list and post body')
           PY
