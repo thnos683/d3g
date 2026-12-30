@@ -1,0 +1,30 @@
+name: DCInside connectivity probe
+on:
+  push:
+    branches: [codex/gallery-probe]
+    paths: [.github/workflows/codex-gallery-probe.yml]
+permissions:
+  contents: read
+jobs:
+  gallery:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m pip install "curl-cffi>=0.18,<0.19" beautifulsoup4
+      - name: Fetch the actual gallery list
+        run: |
+          python - <<'PY'
+          from curl_cffi import requests
+          from bs4 import BeautifulSoup
+          url = 'https://gall.dcinside.com/mgallery/board/lists/?id=boobs'
+          with requests.Session(impersonate='chrome', timeout=15) as session:
+              response = session.get(url)
+              print(f'HTTP {response.status_code}, cf-mitigated={response.headers.get("cf-mitigated", "-")}')
+              rows = BeautifulSoup(response.content, 'html.parser').select('table.gall_list tbody tr.us-post')
+              print(f'Gallery post rows: {len(rows)}')
+              if response.status_code != 200 or not rows:
+                  raise SystemExit(1)
+          PY
