@@ -1,4 +1,4 @@
-name: DCInside Chromium connectivity
+name: DCInside mobile gallery connectivity
 on:
   push:
     branches: [codex/gallery-probe]
@@ -26,7 +26,7 @@ jobs:
           import urllib.request
           from playwright.sync_api import sync_playwright
 
-          url = 'https://gall.dcinside.com/mgallery/board/lists/?id=boobs'
+          url = 'https://m.dcinside.com/board/boobs'
           chrome = shutil.which('google-chrome') or shutil.which('google-chrome-stable')
           if not chrome:
               raise SystemExit('Chrome is unavailable on the runner')
@@ -58,13 +58,13 @@ jobs:
                           response.headers.get('cf-mitigated', '-'), flush=True,
                       ) if response.request.is_navigation_request() and response.url.startswith(url) else None)
                       page.goto(url, wait_until='domcontentloaded', timeout=25000)
-                      table = page.locator('table.gall_list tbody')
+                      table = page.locator('a[href*="/board/boobs/"]').first
                       try:
                           table.wait_for(state='attached', timeout=25000)
                       except Exception:
                           print('Gallery did not load. Page title:', page.title(), flush=True)
                           raise SystemExit(1)
-                      rows = table.locator('tr.us-post').count()
+                      rows = page.locator('a[href*="/board/boobs/"]').count()
                       print('Gallery post rows:', rows, flush=True)
                       if not rows:
                           raise SystemExit(1)
