@@ -64,6 +64,7 @@ MAX_EXTERNAL_IMAGES_PER_PAGE = int(os.getenv('MAX_EXTERNAL_IMAGES_PER_PAGE', '30
 MAX_IMAGE_BYTES = int(os.getenv('MAX_IMAGE_BYTES', str(20 * 1024 * 1024)))
 MAX_POST_BYTES = int(os.getenv('MAX_POST_BYTES', str(200 * 1024 * 1024)))
 HTTP_TIMEOUT = int(os.getenv('HTTP_TIMEOUT', '10'))
+DC_GALLERY_RELAY_URL = os.getenv('DC_GALLERY_RELAY_URL', '').strip()
 
 # 게시글 영상 인코딩 지연 대응: 2초 간격, 최대 60초
 VIDEO_RETRY_INTERVAL_SECONDS = max(1.0, float(os.getenv('VIDEO_RETRY_INTERVAL_SECONDS', '2')))
@@ -479,14 +480,99 @@ class _DCSession(curl_requests.Session):
             raise requests.RequestException(str(exc), response=exc.response) from exc
 
 
+class _DCRelaySession(requests.Session):
+    """Send DCInside requests through the authenticated Seoul relay in GitHub Actions."""
+
+    def __init__(self, endpoint):
+        super().__init__()
+        parsed = urlparse(endpoint)
+        if (parsed.scheme != 'https' or not parsed.hostname
+                or not parsed.hostname.endswith('.supabase.co')
+                or parsed.username or parsed.password or parsed.port):
+            raise requests.RequestException('Invalid DC_GALLERY_RELAY_URL')
+        self.endpoint = endpoint
+        self.token = ''
+        self.renew_at = 0.0
+
+    def _github_token(self):
+        if time.monotonic() < self.renew_at:
+            return self.token
+        url = os.getenv('ACTIONS_ID_TOKEN_REQUEST_URL')
+        credential = os.getenv('ACTIONS_ID_TOKEN_REQUEST_TOKEN')
+        if not url or not credential:
+            raise requests.RequestException('GitHub Actions relay requires id-token: write')
+        try:
+            with super().request(
+                'GET', url, params={'audience': 'dc-monitor-seoul-relay'},
+                headers={'Authorization': f'Bearer {credential}'}, timeout=10,
+                allow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                self.token = response.json()['value']
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            raise requests.RequestException('GitHub Actions OIDC token request failed') from exc
+        self.renew_at = time.monotonic() + 180
+        return self.token
+
+    def request(self, method, url, *, headers=None, data=None, timeout=HTTP_TIMEOUT,
+                stream=False, allow_redirects=True):
+        referer = (headers or {}).get('Referer')
+        for _ in range(10):
+            if not _is_dc_relay_host(urlparse(url).hostname or ''):
+                raise requests.RequestException('DCInside relay rejected a non-DCInside destination')
+            payload = {'method': method, 'url': url, 'referer': referer, 'form': data,
+                       'timeoutMs': int(timeout * 1000)}
+            for attempt in range(2):
+                response = super().request(
+                    'POST', self.endpoint, json=payload, stream=True,
+                    headers={'Authorization': f'Bearer {self._github_token()}',
+                             'x-region': 'ap-northeast-2'},
+                    timeout=timeout + 15, allow_redirects=False,
+                )
+                if response.status_code != 401 or attempt:
+                    break
+                response.close()
+                self.renew_at = 0.0
+
+            status = response.headers.get('X-DC-Upstream-Status', '')
+            if response.status_code != 200 or not status.isdecimal() or not 100 <= int(status) <= 599:
+                actual = response.status_code
+                response.close()
+                raise requests.RequestException(f'DCInside relay request failed (HTTP {actual})')
+
+            response.status_code = int(status)
+            response.url = url
+            response.reason = response.headers.get('X-DC-Upstream-Reason', '')
+            response.headers = requests.structures.CaseInsensitiveDict({
+                name[5:]: value for name, value in response.headers.items()
+                if name.lower().startswith('x-dc-') and not name.lower().startswith('x-dc-upstream-')
+            })
+            if 'charset' in response.headers.get('Content-Type', '').lower():
+                response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+            response.encoding = response.encoding or 'utf-8'
+            if not allow_redirects or not response.is_redirect:
+                if not stream:
+                    try:
+                        _ = response.content
+                    finally:
+                        response.close()
+                return response
+
+            url = urljoin(url, response.headers['Location'])
+            response.close()
+            if method == 'POST' and response.status_code in (301, 302, 303):
+                method, data = 'GET', None
+        raise requests.TooManyRedirects('DCInside relay redirect limit exceeded')
+
+
 class get_dc_session(object):
-    """DCInside 요청에 Chrome 호환 TLS 및 HTTP 연결을 사용한다."""
+    """DCInside 전용 세션을 만든다."""
     @classmethod
     def create_new(cls):
-        cls.instance = _DCSession(
-            impersonate='chrome',
-            response_class=_DCResponse,
-        )
+        if DC_GALLERY_RELAY_URL:
+            cls.instance = _DCRelaySession(DC_GALLERY_RELAY_URL)
+        else:
+            cls.instance = _DCSession(impersonate='chrome', response_class=_DCResponse)
         return cls()
     def __new__(cls):
         if not hasattr(cls, 'instance'):
@@ -1056,6 +1142,12 @@ def is_dcinside_host(host: str) -> bool:
     host = (host or "").lower().rstrip(".")
     return host == "dcinside.com" or host.endswith(".dcinside.com")
 
+
+def _is_dc_relay_host(host: str) -> bool:
+    host = host.lower()
+    return is_dcinside_host(host) or host == 'dcinside.co.kr' or host.endswith('.dcinside.co.kr')
+
+
 def record_external_link(
     *,
     gallery_id: str,
@@ -1143,9 +1235,10 @@ def safe_get(url: str, *, referer: str | None = None, timeout: int | float = HTT
 
         try:
             parsed_current = urlparse(current)
+            host = parsed_current.hostname or ''
             request_session = (
                 get_dc_session()
-                if is_dcinside_host(parsed_current.hostname or '')
+                if is_dcinside_host(host) or (DC_GALLERY_RELAY_URL and _is_dc_relay_host(host))
                 else get_session()
             )
             resp = request_session.get(
@@ -3602,7 +3695,11 @@ def run_github():
         table = BeautifulSoup(html, 'html.parser').select_one('table.gall_list tbody')
         if table is None:
             raise SystemExit('DCInside gallery check failed: gallery table not found')
-        print(f'DCInside gallery check passed: {len(table.select("tr.us-post"))} post rows')
+        rows = table.select('tr.us-post td.gall_num')
+        post_count = sum(row.get_text(strip=True).isdecimal() for row in rows)
+        if not post_count:
+            raise SystemExit('DCInside gallery check failed: no numbered posts')
+        print(f'DCInside gallery check passed: {post_count} post rows')
         return
 
     monitor = Notification(

@@ -10,6 +10,7 @@ on:
         default: 'https://gall.dcinside.com/mgallery/board/lists?id=boobs'
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   monitor:
@@ -20,6 +21,7 @@ jobs:
     timeout-minutes: 360
     env:
       PYTHONIOENCODING: 'utf-8'
+      DC_GALLERY_RELAY_URL: https://jzaenyngrjspekhdklai.supabase.co/functions/v1/dc-gallery-relay
       DC_GALLERY_URL: ${{ inputs.gallery_url || vars.DC_GALLERY_URL }}
       GUESTBOOK_INTEREST_USERS: ${{ vars.GUESTBOOK_INTEREST_USERS }}
       # 6시간 강제 종료 전에 암호화/Artifact 업로드 시간을 남기기 위해 5시간에 정상 종료.

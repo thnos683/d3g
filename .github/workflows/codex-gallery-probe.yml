@@ -1,77 +1,92 @@
-name: DCInside Supabase Seoul connectivity
+name: Test GitHub monitoring through Supabase Seoul
 on:
   push:
     branches: [codex/gallery-probe]
-    paths: [.github/workflows/codex-gallery-probe.yml]
+    paths: ['.github/workflows/codex-gallery-probe.yml', main_github.py]
 permissions:
   contents: read
   id-token: write
 jobs:
   gallery:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: windows-2025
+    timeout-minutes: 6
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONIOENCODING: utf-8
+      DC_GALLERY_URL: https://gall.dcinside.com/mgallery/board/lists/?id=boobs
+      DC_GALLERY_RELAY_URL: https://jzaenyngrjspekhdklai.supabase.co/functions/v1/dc-gallery-connectivity-probe
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - run: python -m pip install "beautifulsoup4~=4.11.0"
-      - name: Read the real gallery and latest post through Seoul
+      - run: python -m pip install -r requirements.txt
+      - name: Check production gallery entry point
+        run: python -u main_github.py --check-gallery
+      - name: Collect a real post using the existing monitor
         run: |
-          python - <<'PY'
-          import json
+          python -u - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from urllib.parse import urljoin, urlparse
+          import logging
           import os
-          from urllib.error import HTTPError
-          from urllib.parse import urlencode, urlparse, parse_qs
-          from urllib.request import Request, urlopen
+
           from bs4 import BeautifulSoup
+          import main_github as monitor_app
 
-          endpoint = 'https://jzaenyngrjspekhdklai.supabase.co/functions/v1/dc-gallery-connectivity-probe'
-          oidc_endpoint = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&' + urlencode({'audience': 'dc-monitor-connection-check'})
-          request = Request(oidc_endpoint, headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
-          with urlopen(request, timeout=10) as response:
-              token = json.load(response)['value']
+          with TemporaryDirectory(prefix='dc-gallery-hosted-test-') as temp:
+              folder = Path(temp)
+              os.chdir(folder)
+              monitor_app.SHARED_DIR = folder / 'shared'
+              worker = monitor_app.Notification(os.environ['DC_GALLERY_URL'], False, False, '', '', None)
+              worker.logger.setLevel(logging.WARNING)
+              assert worker.setup() and worker.recent > 0, 'Gallery setup did not read the latest post'
+              latest = worker.recent
+              processed = []
+              bodies = []
 
-          def read(layout, post_id=None):
-              params = {'layout': layout}
-              if post_id:
-                  params['post'] = post_id
-              request = Request(endpoint + '?' + urlencode(params), method='POST', data=b'', headers={
-                  'Authorization': 'Bearer ' + token,
-                  'x-region': 'ap-northeast-2',
-              })
-              try:
-                  with urlopen(request, timeout=18) as response:
-                      upstream = response.headers['X-DC-Upstream-Status']
-                      print(layout, 'post' if post_id else 'list', 'region', response.headers.get('x-sb-edge-region'),
-                            'upstream', upstream, 'challenge', response.headers.get('X-DC-Challenge'), flush=True)
-                      return response.read(4 * 1024 * 1024) if upstream == '200' else b''
-              except HTTPError as error:
-                  print(f'Relay request failed: HTTP {error.code}', flush=True)
-                  return b''
+              def collect(title, author, post_id, post_html=None):
+                  post_url = f'https://gall.dcinside.com{worker.gallery_type}board/view?id={worker.gallery_id}&no={post_id}'
+                  html = post_html or monitor_app.get_html(post_url)
+                  assert isinstance(html, str), f'Post request failed: {html}'
+                  body = BeautifulSoup(html, 'html.parser').select_one('.write_div, .writing_view_box, .view_content_wrap')
+                  assert body is not None, 'The response did not contain a real post body'
+                  processed.append(post_id)
+                  bodies.append((post_url, body))
+                  print(f'Actual post body fetched: {post_id}; parsed title and author: {bool(title.strip() and author.strip())}')
 
-          for layout in ('desktop', 'mobile'):
-              html = read(layout)
-              if not html:
-                  continue
-              dom = BeautifulSoup(html, 'html.parser')
-              if layout == 'desktop':
-                  rows = dom.select('table.gall_list tbody tr.us-post')
-                  ids = [parse_qs(urlparse(a['href']).query).get('no', [''])[0]
-                         for row in rows for a in row.select('a[href*="board/view"]')]
-              else:
-                  prefix = '/board/boobs/'
-                  ids = [urlparse(a['href']).path.rsplit('/', 1)[-1]
-                         for a in dom.select('a[href*="/board/boobs/"]')
-                         if urlparse(a['href']).path.startswith(prefix)]
-              ids = list(dict.fromkeys(n for n in ids if n.isdecimal()))
-              print('Real gallery rows:', len(ids), flush=True)
-              if not ids:
-                  continue
-              post = BeautifulSoup(read(layout, ids[0]), 'html.parser')
-              if post.select_one('.write_div, .writing_view_box, .view_content_wrap, .thum-txt'):
-                  print('Real post body verified:', ids[0], flush=True)
+              worker.recent = latest - 1
+              worker.notification_action = collect
+              worker.register_post_feature_tracking = lambda *_args, **kwargs: kwargs.get('post_html')
+              assert worker.new_article_action(), 'Follow-up gallery polling failed'
+              assert processed, 'No post passed the actual monitoring callback'
+              print('Actual monitoring callback processed posts:', len(processed))
+
+              post_id = processed[-1]
+              with monitor_app.get_dc_session().post(
+                  'https://m.dcinside.com/ajax/response-comment',
+                  data={'id': worker.gallery_id, 'no': str(post_id), 'cpage': '1'},
+                  headers={'Referer': f'https://m.dcinside.com/board/{worker.gallery_id}/{post_id}'},
+                  timeout=10,
+              ) as response:
+                  print('Actual comment API status:', response.status_code)
+
+              for post_url, body in bodies:
+                  attachment = next(
+                      (urljoin(post_url, value) for img in body.select('img') if
+                       (value := img.get('data-original') or img.get('data-src') or img.get('src')) and
+                       monitor_app._is_dc_relay_host(urlparse(urljoin(post_url, value)).hostname or '')),
+                      None,
+                  )
+                  if not attachment:
+                      continue
+                  with monitor_app.safe_get(attachment, referer=post_url, stream=True) as media:
+                      chunk = next(media.iter_content(chunk_size=4096), b'') if media.ok else b''
+                      print('Actual image stream status:', media.status_code, 'received bytes:', len(chunk))
                   break
-              print('Post body missing', flush=True)
-          else:
-              raise SystemExit('The hosted path did not return the real list and post body')
+              else:
+                  print('No DCInside image on the sampled post')
           PY
